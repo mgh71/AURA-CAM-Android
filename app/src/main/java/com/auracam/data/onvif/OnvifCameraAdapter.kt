@@ -5,6 +5,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import io.github.hyeonmo.client.OnvifClient
 import io.github.hyeonmo.models.Device
+import io.github.hyeonmo.models.OnvifDevice
 import com.auracam.domain.camera.CameraAdapter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -17,7 +18,7 @@ import java.net.InetAddress
 class OnvifCameraAdapter(context: Context) : CameraAdapter {
     private val appContext = context.applicationContext
     private val found = linkedMapOf<String, Device>()
-    private var client: OnvifClient? = null
+    private var client: OnvifDevice? = null
     private var user = ""
     private var secret = ""
     private var eventSession: Any? = null

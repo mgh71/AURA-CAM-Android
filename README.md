@@ -45,7 +45,7 @@ Open the repository in Android Studio and run **Build > Build APK(s)**, or run:
 gradle --no-daemon assembleDebug
 ```
 
-GitHub Actions builds `app-debug.apk` and uploads the `aura-cam-debug-apk` artifact on push, pull request, or manual dispatch.
+GitHub Actions builds only the ARM 64-bit (`arm64-v8a`) debug APK and uploads `app-arm64-v8a-debug.apk` as the `aura-cam-arm64-v8a-debug-apk` artifact on push, pull request, or manual dispatch. This APK is for 64-bit ARM Android devices; it is not intended for 32-bit ARM or x86 devices.
 
 ## Source layout
 
