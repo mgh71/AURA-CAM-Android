@@ -13,7 +13,6 @@ android {
         targetSdk = 35
         versionCode = 2
         versionName = "0.2.0"
-        ndk { abiFilters.add("arm64-v8a") }
     }
     // Emit only the 64-bit ARM APK; do not produce a universal or 32-bit APK.
     splits {
