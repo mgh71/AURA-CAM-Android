@@ -1,58 +1,60 @@
 # AURA CAM
 
-Android starter project for the SFIORD Y335 PTZ bulb camera. It provides a Persian/English, RTL/LTR Jetpack Compose interface and protocol-neutral camera contracts. It is an honest UI/demo build, not a working Y335 client yet.
+Android app for local SFIORD Y335 camera control. The app now uses ONVIF for local discovery, PTZ, profile/stream URI retrieval, and generic motion events; AndroidX Media3 plays the RTSP stream. These standard-protocol features are implemented, but exact compatibility with the user's Y335 firmware has not yet been device-tested.
 
-## Current status
+## Features that can work over local ONVIF/RTSP
 
-- Kotlin, Jetpack Compose, Material 3, MVVM-style screen state, and a camera adapter boundary are in place.
-- The dark blue UI includes a joystick-style PTZ control, demo favorites, Smart Patrol dwell settings, recording/event/tracking status, language switching, and Wi-Fi QR provisioning screens.
-- All camera capabilities start as `UNKNOWN`. The included `DemoCameraAdapter` never sends network traffic. Buttons that depend on the camera explain that they are demo-only.
-- Continuous recording and event markers are modeled as separate adapter operations. Intended tracking targets are general motion, people, vehicles, and animals; after tracking, Patrol should resume.
-- No Y335/CareCam Pro QR payload, cloud API, credentials, ONVIF endpoint, RTSP URL, or camera command is embedded or fabricated. The pairing screen deliberately does not render a scannable code.
-- The form does not transmit or persist Wi-Fi credentials. Avoid entering sensitive credentials in demo builds.
+- Discover ONVIF cameras on the same Wi-Fi/LAN.
+- Enter the camera's ONVIF username and password in the app, connect, and retrieve a video profile and RTSP URI.
+- View RTSP live video with Media3.
+- Use the joystick for directional PTZ commands; release to send stop.
+- Save the current ONVIF absolute PTZ position as an app favorite and recall it. Favorites are in memory for the current connection and are cleared on reconnect/app restart.
+- Run a dwell-time patrol between saved positions while the app process remains alive.
+- Subscribe to the generic ONVIF `VideoSource/MotionAlarm` event and show time markers if the camera exposes that event.
+- Switch Persian/English and RTL/LTR; dark blue Compose UI.
 
-## Requirements
+## Required first run
 
-- Android Studio with Android SDK Platform 35 installed.
+1. Keep the phone on the same local network as the camera. Enable ONVIF in the camera/vendor settings if that option exists.
+2. Find the camera with **Setup > Discover cameras on LAN**.
+3. Enter the ONVIF account credentials that are configured on the camera. The app does not set or guess a password. Credentials stay in process memory and are not saved to disk.
+4. Connect, then verify live video, each PTZ direction, stop-on-release, saving/recalling a position, and motion-event subscription on this exact Y335.
+
+If discovery returns nothing, ONVIF may be disabled, blocked by the access point, unavailable on that firmware, or exposed on an address not advertised through WS-Discovery. Use Onvier or another ONVIF scanner on the same LAN to verify the service URL, then enter that full URL in AURA CAM. Do not enter an RTSP URL in the ONVIF service field.
+
+## Features still requiring vendor support or device verification
+
+- **Continuous recording:** this app does not write or control video recordings. Keep the camera's continuous SD-card recording enabled in CareCam Pro until a Y335-supported ONVIF recording service or official SDK is confirmed. Recording and event markers are separate behaviors.
+- **Event markers:** generic ONVIF motion markers work only if this firmware returns the event. The marker is in the app; it does not prove that video was recorded.
+- **Person/vehicle/animal recognition and auto tracking:** generic ONVIF motion events do not identify those object classes or steer the camera. This requires a verified camera-side feature/API or a separately selected and tested vision model. The intended behavior is to resume Patrol after tracking ends.
+- **Patrol without the app/phone:** current patrol is controlled by an app coroutine. It stops if Android kills the process or the phone powers down. Unattended operation requires verified camera-side preset-tour support or a separate always-on controller. A screen-off phone may still work while the process remains alive, but Android does not guarantee that here.
+- **QR Wi-Fi pairing and CareCam cloud remote access:** the screen remains a placeholder. No official QR payload or cloud API is available in this repository. Provision the camera through CareCam Pro for now.
+- **Remote control:** there is no built-in vendor cloud transport. For remote access, use a VPN such as WireGuard/Tailscale to reach the camera's LAN address; do not expose its ONVIF/RTSP ports directly to the public internet. ONVIF/RTSP on a local camera commonly uses cleartext transport, so use it only on a trusted LAN or inside a VPN tunnel.
+
+Reports of other CareCam devices supporting ONVIF/RTSP do not verify this particular Y335. ONVIF conformance is tied to exact product and firmware; the authoritative ONVIF database explains this version-specific scope: https://www.onvif.org/conformant-products/. The Android Media3 RTSP implementation supports H.264 (with SDP SPS/PPS) and a limited set of audio formats: https://developer.android.com/media/media3/exoplayer/rtsp. The ONVIF Java client used here documents WS-Security digest, discovery, media URI, PTZ, and PullPoint events; its own listed test device is a different camera: https://github.com/Hyeon-moGu/onvif-java.
+
+## Build
+
+- Android Studio with Android SDK Platform 35.
 - JDK 17.
-- Gradle 8.9 (Android Gradle Plugin 8.7.3).
+- Gradle 8.9 / Android Gradle Plugin 8.7.3.
 
-Open this directory in Android Studio, allow Gradle sync, then choose **Build > Build App Bundle(s) / APK(s) > Build APK(s)**. The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
-
-From a terminal with Gradle 8.9 and Android SDK configured:
+Open the repository in Android Studio and run **Build > Build APK(s)**, or run:
 
 ```shell
 gradle --no-daemon assembleDebug
 ```
 
-The GitHub Actions workflow builds the same debug APK on pushes to `main`/`master`, pull requests, or manual dispatch. Download it from the `aura-cam-debug-apk` workflow artifact.
+GitHub Actions builds `app-debug.apk` and uploads the `aura-cam-debug-apk` artifact on push, pull request, or manual dispatch.
 
-## Project layout
+## Source layout
 
 ```text
-app/src/main/java/com/auracam/MainActivity.kt       Compose UI and demo MVVM state
-app/src/main/java/com/auracam/domain/camera/CameraContracts.kt  Protocol boundary
-app/src/main/java/com/auracam/data/demo/DemoCameraAdapter.kt    Non-network demo adapter
+app/src/main/java/com/auracam/MainActivity.kt
+app/src/main/java/com/auracam/domain/camera/CameraContracts.kt
+app/src/main/java/com/auracam/data/onvif/OnvifCameraAdapter.kt
 app/src/main/AndroidManifest.xml
 .github/workflows/android.yml
 ```
 
-## Verified integration work still required
-
-The supplied device ID, firmware string, and SDK version help identify the installed camera but do not define its wire protocol. Before implementing a real adapter, obtain an official SDK/API and license terms, or test a documented standard against this exact camera and firmware:
-
-1. Establish authenticated ONVIF discovery and verify PTZ movement, stop, preset save/recall, and any patrol support on the Y335.
-2. Verify RTSP stream URL/authentication and supported codecs on the device; do not assume advertised support works in this firmware.
-3. Obtain the official QR provisioning format and account/cloud pairing flow from the vendor. Until then, QR setup stays a nonfunctional UI.
-4. Confirm whether recording, motion events, and tracking are camera-side capabilities. The app cannot promise unattended scheduling while the phone is off unless a camera-side scheduler or always-on local controller is verified.
-5. Implement LAN and remote transports with authenticated TLS where supported, secure credential storage, timeouts, and explicit capability discovery. Avoid exposing camera ports directly to the internet.
-
-Keep each integration behind `CameraAdapter`. Report unsupported functions as `NO`, untested functions as `UNKNOWN`, and only promote a capability to `YES` after device-level verification.
-
-## Architecture notes
-
-The UI currently uses a small `ViewModel` as demo state and depends on `CameraAdapter`, which keeps protocol choices replaceable. A production iteration should split domain use cases, repositories, persistence, background scheduling, secure settings, and protocol implementations into modules/packages. It should also move visible text to Android string resources for translator workflows. No background worker is enabled because a worker cannot keep a camera patrol running without a verified reachable control endpoint and scheduling strategy.
-
-## License
-
-No license has been selected. Add one before publishing or accepting external contributions.
+The ONVIF Java dependency is Apache-2.0 licensed. Keep protocol operations behind `CameraAdapter`; do not advertise a feature as supported until it passes against this exact camera and firmware.
