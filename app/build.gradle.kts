@@ -38,5 +38,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-rtsp:1.6.1")
     implementation("androidx.media3:media3-ui:1.6.1")
     implementation("io.github.hyeon-mogu:onvif-java:1.4.1")
+    // onvif-java requests 1.18, which is not published to Maven Central.
+    // Pin the compatible published coordinate/version to keep CI resolvable.
+    implementation("io.github.rburgst:okhttp-digest:1.21")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
