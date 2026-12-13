@@ -5,7 +5,6 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import io.github.hyeonmo.client.OnvifClient
 import io.github.hyeonmo.models.Device
-import io.github.hyeonmo.models.OnvifDevice
 import com.auracam.domain.camera.CameraAdapter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -47,13 +46,16 @@ class OnvifCameraAdapter(context: Context) : CameraAdapter {
         val endpointHost = if (device != null) device.getHostName() else (Uri.parse(host).host ?: "")
         val address = InetAddress.getByName(endpointHost)
         require(address.isSiteLocalAddress || address.isLinkLocalAddress) { "For safety, connect to a private LAN address (including through your VPN). Do not use a public forwarded camera address." }
-        val builder = if (device != null) OnvifClient.connect(device) else {
+        val connectAddress = if (device != null) device.getHostName() else {
             require(host.startsWith("http://") || host.startsWith("https://")) { "Enter the full ONVIF service URL or choose a discovered camera." }
-            OnvifClient.connect(OnvifDevice(host, username, password).apply { setBaseUrl(host); addAddress(host) })
+            val uri = Uri.parse(host)
+            val port = if (uri.port >= 0) ":${uri.port}" else ""
+            "${uri.scheme}://${uri.host}$port"
         }
+        val builder = OnvifClient.connect(connectAddress)
         val connected = builder.credentials(username, password).buildAsync().get(20, TimeUnit.SECONDS)
         val profile = connected.media().getMediaProfiles().get(10, TimeUnit.SECONDS)
-            .firstOrNull { it.encoding != null }
+            .firstOrNull()
             ?: error("ONVIF connected, but the camera returned no video profile.")
         val rawStream = connected.media().getMediaStreamURI(profile).get(10, TimeUnit.SECONDS).toString()
         client = connected
