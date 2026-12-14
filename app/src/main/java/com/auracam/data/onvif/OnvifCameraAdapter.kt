@@ -1,151 +1,308 @@
 package com.auracam.data.onvif
 
 import android.content.Context
-import android.net.Uri
 import android.net.wifi.WifiManager
-import io.github.hyeonmo.client.OnvifClient
-import io.github.hyeonmo.models.Device
-import io.github.hyeonmo.models.OnvifDevice
+import com.auracam.data.network.NetworkBinder
+import com.auracam.data.network.PrivateNetwork
 import com.auracam.domain.camera.CameraAdapter
+import com.auracam.domain.camera.CameraException
+import com.auracam.domain.camera.CameraException.Kind
+import com.auracam.domain.camera.CameraSession
+import com.auracam.domain.camera.DiscoveredCamera
+import com.auracam.domain.camera.MotionEvent
+import com.auracam.domain.camera.PtzPreset
+import com.auracam.domain.camera.PtzVelocity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
-import java.util.function.Consumer
+import java.io.IOException
 import java.net.InetAddress
+import java.net.URI
+import java.net.UnknownHostException
+import java.net.URLEncoder
 
-/** Local ONVIF implementation. Device feature support is still decided by the camera's replies. */
+/**
+ * ONVIF implementation of [CameraAdapter]. Everything that touches the network runs on
+ * Dispatchers.IO, and all PTZ/preset commands go through one mutex so "move" and "stop" can never
+ * overtake each other.
+ */
 class OnvifCameraAdapter(context: Context) : CameraAdapter {
     private val appContext = context.applicationContext
-    private val found = linkedMapOf<String, Device>()
-    private var client: OnvifDevice? = null
-    private var user = ""
-    private var secret = ""
-    private var eventSession: Any? = null
-    private val savedPositions = linkedMapOf<String, Any>()
+    private val binder = NetworkBinder(appContext)
+    private val soap = SoapTransport()
+    private val api = OnvifApi(soap)
+    private val commandLock = Mutex()
 
-    override suspend fun discover(): List<String> = withContext(Dispatchers.IO) {
+    private class Link(
+        val deviceUrl: String,
+        val mediaUrl: String,
+        val ptzUrl: String?,
+        val eventsUrl: String?,
+        val ptzToken: String,
+        val session: CameraSession,
+        val username: String,
+        val password: String,
+    )
+
+    @Volatile private var link: Link? = null
+
+    override val session: CameraSession? get() = link?.session
+
+    // ---- Discovery ------------------------------------------------------------------------
+
+    override suspend fun discover(): List<DiscoveredCamera> = withContext(Dispatchers.IO) {
         val wifi = appContext.getSystemService(WifiManager::class.java)
-        val lock = wifi.createMulticastLock("AuraCamOnvifDiscovery").apply { setReferenceCounted(false); acquire() }
+        // Without a multicast lock many phones drop incoming multicast packets to save battery.
+        val lock = wifi?.createMulticastLock("AuraCam.discovery")?.also {
+            it.setReferenceCounted(false)
+            it.acquire()
+        }
         try {
-            val devices = OnvifClient.discover(10_000).get(12, TimeUnit.SECONDS)
-            synchronized(found) {
-                found.clear()
-                devices.forEach { device -> found[device.getHostName()] = device }
-                found.keys.toList()
-            }
+            binder.bindToWifi()
+            WsDiscovery.probe(DISCOVERY_TIMEOUT_MS, binder.wifiInterface())
+                .filter { isPrivateHost(it.host) }
+                .sortedBy { it.host }
+        } catch (e: IOException) {
+            throw CameraException(e.message ?: "Discovery failed", Kind.Network, e)
         } finally {
-            if (lock.isHeld) lock.release()
+            if (lock != null && lock.isHeld) lock.release()
+            if (link == null) binder.unbind()
         }
     }
 
-    override suspend fun connect(host: String, username: String, password: String): String = withContext(Dispatchers.IO) {
-        require(host.isNotBlank()) { "Enter the camera's local IP address or select a discovered camera." }
-        require(username.isNotBlank()) { "Enter the camera's ONVIF username." }
-        require(password.isNotBlank()) { "Enter the camera's ONVIF password." }
-        val device = synchronized(found) { found[host] }
-        val endpointHost = if (device != null) device.getHostName() else (Uri.parse(host).host ?: "")
-        val address = InetAddress.getByName(endpointHost)
-        require(address.isSiteLocalAddress || address.isLinkLocalAddress) { "For safety, connect to a private LAN address (including through your VPN). Do not use a public forwarded camera address." }
-        val connectAddress = if (device != null) device.getHostName() else {
-            require(host.startsWith("http://") || host.startsWith("https://")) { "Enter the full ONVIF service URL or choose a discovered camera." }
-            val uri = Uri.parse(host)
-            val port = if (uri.port >= 0) ":${uri.port}" else ""
-            "${uri.scheme}://${uri.host}$port"
+    private fun isPrivateHost(host: String): Boolean = try {
+        PrivateNetwork.isAllowed(InetAddress.getByName(host))
+    } catch (e: Exception) {
+        false
+    }
+
+    // ---- Connection -----------------------------------------------------------------------
+
+    override suspend fun connect(target: String, username: String, password: String): CameraSession =
+        withContext(Dispatchers.IO) {
+            commandLock.withLock {
+                if (username.isBlank() || password.isBlank()) {
+                    throw CameraException("Username and password are required", Kind.MissingCredentials)
+                }
+                disconnectLocked()
+
+                val candidates = TargetParser.candidates(target)
+                val host = URI(candidates.first()).host
+                val address = try {
+                    InetAddress.getByName(host)
+                } catch (e: UnknownHostException) {
+                    throw CameraException("Unknown host: $host", Kind.InvalidAddress, e)
+                }
+                if (!PrivateNetwork.isAllowed(address)) {
+                    throw CameraException("Refusing to connect to a public address: $host", Kind.PublicAddress)
+                }
+                binder.bindFor(address)
+
+                soap.username = username
+                soap.password = password
+                soap.clockOffsetMillis = 0L
+
+                try {
+                    val deviceUrl = findDeviceService(candidates)
+                    val services = api.discoverServices(deviceUrl)
+                    val mediaUrl = services.media ?: throw CameraException("No media service", Kind.Unsupported)
+                    val profiles = api.getProfiles(mediaUrl)
+                    if (profiles.isEmpty()) throw CameraException("The camera returned no video profile", Kind.NoProfile)
+
+                    val chosen = ProfilePicker.pickDefault(profiles)
+                    val streamUri = resolveStreamUri(mediaUrl, chosen.token, deviceUrl)
+                    val name = try {
+                        api.deviceName(deviceUrl)
+                    } catch (e: CameraException) {
+                        null
+                    } ?: host
+
+                    val ptzToken = ProfilePicker.ptzToken(profiles, chosen)
+                    val session = CameraSession(
+                        displayName = name,
+                        host = host,
+                        profiles = profiles.sortedByDescending { it.pixels },
+                        activeProfile = chosen,
+                        streamUri = streamUri,
+                        canPtz = services.ptz != null && profiles.any { it.hasPtz },
+                        canReceiveEvents = services.events != null,
+                    )
+                    link = Link(deviceUrl, mediaUrl, services.ptz, services.events, ptzToken, session, username, password)
+                    session
+                } catch (e: CancellationException) {
+                    resetState()
+                    throw e
+                } catch (e: CameraException) {
+                    resetState()
+                    throw e
+                } catch (e: Exception) {
+                    resetState()
+                    throw CameraException(e.message ?: e.javaClass.simpleName, Kind.Other, e)
+                }
+            }
         }
-        val builder = OnvifClient.connect(connectAddress)
-        val connected = builder.credentials(username, password).buildAsync().get(20, TimeUnit.SECONDS)
-        val profile = connected.media().getMediaProfiles().get(10, TimeUnit.SECONDS)
-            .firstOrNull()
-            ?: error("ONVIF connected, but the camera returned no video profile.")
-        val rawStream = connected.media().getMediaStreamURI(profile).get(10, TimeUnit.SECONDS).toString()
-        client = connected
-        user = username
-        secret = password
-        addRtspCredentials(rawStream)
-    }
 
-    private fun addRtspCredentials(raw: String): String {
-        val uri = Uri.parse(raw)
-        require(uri.scheme.equals("rtsp", ignoreCase = true) && uri.host != null) {
-            "The camera returned an invalid RTSP stream address."
-        }
-        val port = if (uri.port >= 0) ":${uri.port}" else ""
-        val authority = "${Uri.encode(user)}:${Uri.encode(secret)}@${uri.host}$port"
-        return uri.buildUpon().encodedAuthority(authority).build().toString()
-    }
-
-    override suspend fun move(direction: String) { onIo {
-        val ptz = requireClient().ptz()
-        val move = ptz.javaClass.methods.firstOrNull { it.name == "move" && it.parameterCount == 1 }
-            ?: error("This ONVIF camera client has no continuous move operation.")
-        val enumType = move.parameterTypes[0]
-        val directionValue = enumType.enumConstants?.firstOrNull { (it as Enum<*>).name.equals(direction, true) }
-            ?: error("Unsupported PTZ direction: $direction")
-        await(move.invoke(ptz, directionValue))
-    } }
-
-    override suspend fun stop() { onIo {
-        val ptz = requireClient().ptz()
-        val stop = ptz.javaClass.methods.firstOrNull { it.name == "stop" && it.parameterCount == 0 }
-            ?: error("This camera's ONVIF client has no stop operation.")
-        await(stop.invoke(ptz))
-    } }
-
-    override suspend fun savePosition(name: String) = onIo {
-        val ptz = requireClient().ptz()
-        val get = ptz.javaClass.methods.firstOrNull { it.name == "getPosition" && it.parameterCount == 0 }
-            ?: error("The camera does not expose an ONVIF PTZ position read operation.")
-        val position = await(get.invoke(ptz)) ?: error("The camera did not return a PTZ position.")
-        synchronized(savedPositions) { savedPositions[name] = position }
-    }
-
-    override suspend fun goToPosition(name: String) { onIo {
-        val position = synchronized(savedPositions) { savedPositions[name] }
-            ?: error("Saved position not found. Save it again after reconnecting.")
-        val ptz = requireClient().ptz()
-        val move = ptz.javaClass.methods.firstOrNull {
-            it.name == "absoluteMove" && it.parameterCount == 1 && it.parameterTypes[0].isInstance(position)
-        } ?: error("The camera does not support ONVIF absolute PTZ moves.")
-        await(move.invoke(ptz, position))
-    } }
-
-    override suspend fun startMotionEvents(onMotion: () -> Unit) { onIo {
-        val events = requireClient().event()
-        val subscribe = events.javaClass.methods.firstOrNull { it.name == "subscribe" && it.parameterCount == 2 }
-            ?: error("ONVIF event subscription is unavailable in this client.")
-        val callback = Consumer<Any> { event ->
+    /** Tries each candidate URL with an unauthenticated call; a 401 still proves the service is there. */
+    private fun findDeviceService(candidates: List<String>): String {
+        var lastError: CameraException? = null
+        for (url in candidates) {
             try {
-                val related = event.javaClass.methods.firstOrNull { it.name == "isMotionRelated" && it.parameterCount == 0 }?.invoke(event) as? Boolean ?: false
-                val active = event.javaClass.methods.firstOrNull { it.name == "isMotionActive" && it.parameterCount == 0 }?.invoke(event) as? Boolean ?: false
-                if (related && active) onMotion()
-            } catch (_: Exception) { }
+                api.syncClock(url)
+                return url
+            } catch (e: CameraException) {
+                if (e.kind == Kind.Auth) return url
+                lastError = e
+            }
         }
-        eventSession = await(subscribe.invoke(events, "tns1:VideoSource/MotionAlarm", callback))
-    } }
-
-    override suspend fun stopMotionEvents() { onIo {
-        val session = eventSession ?: return@onIo
-        val unsubscribe = session.javaClass.methods.firstOrNull { it.name == "unsubscribe" && it.parameterCount == 0 }
-            ?: error("This ONVIF event session cannot be stopped.")
-        await(unsubscribe.invoke(session))
-        eventSession = null
-    } }
-
-    override suspend fun disconnect() = withContext(Dispatchers.IO) {
-        try { stopMotionEvents() } catch (_: Exception) { }
-        client = null
-        user = ""
-        secret = ""
-        synchronized(savedPositions) { savedPositions.clear() }
+        throw lastError ?: CameraException("Camera not reachable", Kind.Network)
     }
 
-    private fun requireClient() = client ?: error("Connect to the camera first.")
+    private fun resolveStreamUri(mediaUrl: String, token: String, deviceUrl: String): String {
+        val raw = api.getStreamUri(mediaUrl, token)
+        val uri = try {
+            URI(raw)
+        } catch (e: Exception) {
+            throw CameraException("Invalid stream address from camera", Kind.Protocol, e)
+        }
+        if (!"rtsp".equals(uri.scheme, ignoreCase = true) || uri.host == null) {
+            throw CameraException("The camera returned a non-RTSP stream address", Kind.Protocol)
+        }
+        // Use the address we connected to (cameras often advertise an internal one), and drop any
+        // credentials the camera may have embedded; ours are added only when the player starts.
+        val deviceHost = URI(deviceUrl).host
+        val port = if (uri.port >= 0) ":${uri.port}" else ""
+        val path = uri.rawPath.orEmpty()
+        val query = if (uri.rawQuery != null) "?${uri.rawQuery}" else ""
+        return "rtsp://$deviceHost$port$path$query"
+    }
 
-    private suspend fun <T> onIo(block: () -> T): T = withContext(Dispatchers.IO) { block() }
+    override suspend fun selectProfile(token: String): CameraSession = withContext(Dispatchers.IO) {
+        commandLock.withLock {
+            val current = requireLink()
+            val profile = current.session.profiles.firstOrNull { it.token == token }
+                ?: throw CameraException("Unknown profile", Kind.Other)
+            val streamUri = resolveStreamUri(current.mediaUrl, profile.token, current.deviceUrl)
+            val updated = current.session.copy(activeProfile = profile, streamUri = streamUri)
+            link = Link(
+                current.deviceUrl, current.mediaUrl, current.ptzUrl, current.eventsUrl,
+                current.ptzToken, updated, current.username, current.password,
+            )
+            updated
+        }
+    }
 
-    private fun await(value: Any?): Any? = when (value) {
-        is CompletableFuture<*> -> value.get(10, TimeUnit.SECONDS)
-        else -> value
+    override fun streamUriWithCredentials(): String? {
+        val l = link ?: return null
+        val uri = URI(l.session.streamUri)
+        fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+        val port = if (uri.port >= 0) ":${uri.port}" else ""
+        val query = if (uri.rawQuery != null) "?${uri.rawQuery}" else ""
+        return "rtsp://${enc(l.username)}:${enc(l.password)}@${uri.host}$port${uri.rawPath.orEmpty()}$query"
+    }
+
+    override suspend fun disconnect() {
+        withContext(Dispatchers.IO) { commandLock.withLock { disconnectLocked() } }
+    }
+
+    private fun disconnectLocked() {
+        resetState()
+    }
+
+    private fun resetState() {
+        link = null
+        soap.username = ""
+        soap.password = ""
+        soap.clockOffsetMillis = 0L
+        binder.unbind()
+    }
+
+    // ---- PTZ ------------------------------------------------------------------------------
+
+    override suspend fun move(velocity: PtzVelocity) {
+        withLink { l -> api.continuousMove(requirePtz(l), l.ptzToken, velocity) }
+    }
+
+    override suspend fun stop() {
+        withLink { l -> api.stop(requirePtz(l), l.ptzToken) }
+    }
+
+    override suspend fun presets(): List<PtzPreset> =
+        withLink { l -> api.getPresets(requirePtz(l), l.ptzToken) }
+
+    override suspend fun savePreset(name: String): PtzPreset =
+        withLink { l -> api.setPreset(requirePtz(l), l.ptzToken, name) }
+
+    override suspend fun removePreset(token: String) {
+        withLink { l -> api.removePreset(requirePtz(l), l.ptzToken, token) }
+    }
+
+    override suspend fun gotoPreset(token: String) {
+        withLink { l -> api.gotoPreset(requirePtz(l), l.ptzToken, token) }
+    }
+
+    override suspend fun gotoHome() {
+        withLink { l -> api.gotoHome(requirePtz(l), l.ptzToken) }
+    }
+
+    private suspend fun <T> withLink(block: (Link) -> T): T = withContext(Dispatchers.IO) {
+        commandLock.withLock { block(requireLink()) }
+    }
+
+    private fun requireLink(): Link = link ?: throw CameraException("Not connected", Kind.NotConnected)
+
+    private fun requirePtz(l: Link): String =
+        l.ptzUrl ?: throw CameraException("This camera has no PTZ service", Kind.Unsupported)
+
+    // ---- Events ---------------------------------------------------------------------------
+
+    override fun motionEvents(): Flow<MotionEvent> = flow {
+        val l = requireLink()
+        val eventsUrl = l.eventsUrl ?: throw CameraException("This camera has no event service", Kind.Unsupported)
+        var failures = 0
+        while (currentCoroutineContext().isActive) {
+            var subscription: String? = null
+            try {
+                val created = withContext(Dispatchers.IO) { api.createPullPoint(eventsUrl) }
+                subscription = created
+                val renewAt = System.currentTimeMillis() + SUBSCRIPTION_LIFETIME_MS
+                while (currentCoroutineContext().isActive && System.currentTimeMillis() < renewAt) {
+                    val notifications = withContext(Dispatchers.IO) { api.pullMessages(created) }
+                    failures = 0
+                    if (notifications.any { it.isMotionActive }) emit(MotionEvent(System.currentTimeMillis()))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val failure = e as? CameraException ?: CameraException(e.message ?: e.javaClass.simpleName, Kind.Network, e)
+                // Unsupported / auth problems will not fix themselves; transient network errors might.
+                if (failure.kind == Kind.Unsupported || failure.kind == Kind.Auth || ++failures >= MAX_EVENT_FAILURES) throw failure
+                delay(3_000)
+            } finally {
+                val toClose = subscription
+                if (toClose != null) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        try {
+                            api.unsubscribe(toClose)
+                        } catch (e: Exception) {
+                            // best effort: the subscription expires on its own
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val DISCOVERY_TIMEOUT_MS = 4_000
+        const val SUBSCRIPTION_LIFETIME_MS = 8 * 60 * 1000L
+        const val MAX_EVENT_FAILURES = 5
     }
 }
